@@ -18,13 +18,20 @@
 #include <ps5/kernel.h>
 #endif
 
-/* CheatRunner's app_launch_ctx_t (shared by both launch calls). */
+/*
+ * Launch context built by SceShellCore (size 0x28). The field at 0x0c is 1
+ * in the shell's own launches; leaving it 0 makes the crash reporter skip the
+ * coredump (CRS canCoredump=false).
+ */
 typedef struct {
   uint32_t size;
   int32_t user_id;
   uint32_t app_opt;
+  uint32_t flags;
   uint64_t crash_report;
   uint32_t check_flag;
+  uint32_t padding;
+  uint64_t reserved;
 } launch_ctx_t;
 
 bool launch_valid_title_id(const char *title_id) {
@@ -152,8 +159,12 @@ int launch_title(const char *title_id, log_t *log, char *error, size_t size) {
   if (!sceUserServiceGetForegroundUser(&user) && user >= 0) {
     ctx.size = sizeof(ctx);
     ctx.user_id = user;
+    ctx.flags = 1;
   } else {
     user = -1;
+  }
+  if (log) {
+    log_printf(log, "launch %s: user 0x%x, context %s", title_id, (unsigned)user, user >= 0 ? "passed" : "omitted");
   }
 
   if (g_lnc_launch) {
