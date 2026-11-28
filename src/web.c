@@ -30,6 +30,7 @@
 
 #include "config.h"
 #include "fs.h"
+#include "launch.h"
 #include "log.h"
 #include "util.h"
 #include "web_assets.h"
@@ -44,6 +45,9 @@
 #define LOG_READ_MAX (4u * 1024u * 1024u)
 #define COPY_MAX (64u * 1024u)
 #define WEB_THREAD_STACK (512u * 1024u)
+
+/* Set by web_start; launch attempts are logged to dumper.log. */
+static log_t *web_log;
 
 typedef struct {
   char name[NAME_MAX + 1];
@@ -734,9 +738,43 @@ static void serve_static(int fd, const char *path) {
   web_send_reply(fd, 200, "OK", asset->type, NULL, asset->data, asset->length);
 }
 
+static void api_running(int fd) {
+  char title_id[16] = "";
+  web_buf_t json = {0};
+
+  if (launch_running_title(title_id, sizeof(title_id))) {
+    web_buf_puts(&json, "{\"title_id\":");
+    web_buf_json(&json, title_id);
+    web_buf_puts(&json, "}");
+  } else {
+    web_buf_puts(&json, "{\"title_id\":null}");
+  }
+  web_send_buffer(fd, 200, "OK", "application/json", &json);
+}
+
+static void api_launch(int fd, const char *title_id) {
+  char error[128];
+  char running[16];
+
+  if (!launch_valid_title_id(title_id)) {
+    web_send_text(fd, 404, "Not Found", "invalid title id\n");
+    return;
+  }
+  if (launch_running_title(running, sizeof(running))) {
+    web_send_text(fd, 409, "Conflict", "a game is already running\n");
+    return;
+  }
+  if (launch_title(title_id, web_log, error, sizeof(error))) {
+    web_send_text(fd, 502, "Bad Gateway", error);
+    return;
+  }
+  web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+}
+
 static void handle_api(int fd, const char *method, const char *path, const char *query) {
   char segments[4][NAME_MAX + 1];
   bool get = !strcmp(method, "GET");
+  bool post = !strcmp(method, "POST");
   bool remove = !strcmp(method, "DELETE");
   int count = split_path(path, segments, 4);
 
@@ -753,6 +791,14 @@ static void handle_api(int fd, const char *method, const char *path, const char 
     return;
   }
 
+  if (!strcmp(segments[1], "running") && get && count == 2) {
+    api_running(fd);
+    return;
+  }
+  if (!strcmp(segments[1], "launch") && post && count == 3) {
+    api_launch(fd, segments[2]);
+    return;
+  }
   if (!strcmp(segments[1], "log") && get && count == 2) {
     api_log(fd, query);
     return;
@@ -814,7 +860,7 @@ static void handle_request(int fd, char *request, bool csrf) {
   if (!strncmp(target, "/api/debug", 10) && (!target[10] || target[10] == '/')) {
     web_debug_route(fd, method, target, query, csrf);
   } else if (!strncmp(target, "/api/", 5)) {
-    if (!strcmp(method, "POST")) {
+    if (!strcmp(method, "POST") && strncmp(target, "/api/launch/", 12)) {
       web_send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
     } else {
       handle_api(fd, method, target, query);
@@ -928,6 +974,7 @@ int web_start(unsigned short port, log_t *log) {
   bool sized;
   int one = 1;
 
+  web_log = log;
   if (server < 0) {
     return -1;
   }

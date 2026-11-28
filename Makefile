@@ -57,7 +57,7 @@ $(WEB_ASSETS): $(WEB_DIST)/index.html scripts/embed-ui.mjs
 
 $(ELF): $(SOURCES) $(HEADERS) $(WEB_ASSETS) VERSION
 	@mkdir -p $(DIST)
-	$(CC) $(CFLAGS) -o $@ $(SOURCES) -lpthread
+	$(CC) $(CFLAGS) -o $@ $(SOURCES) -lpthread -lSceUserService -lSceSystemService
 
 deploy: $(ELF)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $^

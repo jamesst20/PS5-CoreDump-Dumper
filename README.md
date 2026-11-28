@@ -78,11 +78,14 @@ GET    /api/dumps                 list coredumps and their files
 GET    /api/dumps/<name>          download the dump as a tar archive
 GET    /api/dumps/<name>/<file>   download one file
 DELETE /api/dumps/<name>          delete the dump
+POST   /api/launch/<TitleID>      start an installed game
+GET    /api/running               title id of the running game, or null
 GET    /api/logs                  list available logs
 GET    /api/log?name=<path>       read a log
 ```
 
 The API has no authentication, so only expose it on a trusted local network.
+`POST /api/launch/<TitleID>` returns 409 while a game is already running.
 
 ### Ampr-emu-ng debug
 

@@ -1,0 +1,164 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Starts an installed title. sceLncUtilLaunchApp first, then
+ * sceSystemServiceLaunchApp, the order KrakenMount uses: SystemService often
+ * refuses non-store titles.
+ */
+#include "launch.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef HOST_TEST
+#include <stdlib.h>
+#else
+#include <pthread.h>
+
+#include <ps5/kernel.h>
+#endif
+
+/* CheatRunner's app_launch_ctx_t (shared by both launch calls). */
+typedef struct {
+  uint32_t size;
+  int32_t user_id;
+  uint32_t app_opt;
+  uint64_t crash_report;
+  uint32_t check_flag;
+} launch_ctx_t;
+
+bool launch_valid_title_id(const char *title_id) {
+  size_t length = strlen(title_id);
+
+  if (length != 9 || !memcmp(title_id, "NPXS", 4)) {
+    return false;
+  }
+  for (size_t i = 0; i < 4; i++) {
+    if (title_id[i] < 'A' || title_id[i] > 'Z') {
+      return false;
+    }
+  }
+  for (size_t i = 4; i < 9; i++) {
+    if (title_id[i] < '0' || title_id[i] > '9') {
+      return false;
+    }
+  }
+  return true;
+}
+
+#ifdef HOST_TEST
+
+int launch_title(const char *title_id, log_t *log, char *error, size_t size) {
+  (void)title_id;
+  (void)log;
+  snprintf(error, size, "launch is not available on the host");
+  return -1;
+}
+
+bool launch_running_title(char *title_id, size_t size) {
+  (void)title_id;
+  (void)size;
+  return false;
+}
+
+void launch_self_check(void) {
+  static const struct {
+    const char *id;
+    bool ok;
+  } cases[] = {
+      {"PPSA01234", true},  {"CUSA12345", true},  {"PPSA1234", false},  {"PPSA123456", false},
+      {"ppsa01234", false}, {"PPSA0A234", false}, {"NPXS40000", false}, {NULL, false},
+  };
+
+  for (size_t i = 0; cases[i].id; i++) {
+    if (launch_valid_title_id(cases[i].id) != cases[i].ok) {
+      abort();
+    }
+  }
+}
+
+#else
+
+int sceUserServiceInitialize(void *param);
+int sceUserServiceGetForegroundUser(int *user_id);
+int sceSystemServiceLaunchApp(const char *title_id, const char **argv, launch_ctx_t *ctx);
+int sceSystemServiceGetAppIdOfRunningBigApp(void);
+int sceSystemServiceGetAppTitleId(int app_id, char *title_id);
+
+bool launch_running_title(char *title_id, size_t size) {
+  char title[16] = "";
+  int app_id = sceSystemServiceGetAppIdOfRunningBigApp();
+
+  if (app_id <= 0) {
+    return false;
+  }
+  if (sceSystemServiceGetAppTitleId(app_id, title) || !launch_valid_title_id(title)) {
+    return false;
+  }
+  snprintf(title_id, size, "%s", title);
+  return true;
+}
+
+typedef int (*lnc_launch_fn)(const char *title_id, const char **argv, launch_ctx_t *ctx);
+
+static lnc_launch_fn g_lnc_launch;
+static pthread_once_t g_lnc_once = PTHREAD_ONCE_INIT;
+
+/* libSceSystemService exports, resolved by NID so an unavailable symbol cannot
+ * stop the payload from loading. f-Q8Nd33FBc = sceLncUtilInitialize,
+ * +nRJUD-7qCk = sceLncUtilLaunchApp. */
+static void lnc_init(void) {
+  uint32_t handle = 0;
+  intptr_t init;
+
+  (void)sceUserServiceInitialize(NULL);
+  if (kernel_dynlib_handle(-1, "libSceSystemService.sprx", &handle)) {
+    return;
+  }
+  if ((init = kernel_dynlib_resolve(-1, handle, "f-Q8Nd33FBc"))) {
+    (void)((int (*)(void))init)();
+  }
+  g_lnc_launch = (lnc_launch_fn)kernel_dynlib_resolve(-1, handle, "+nRJUD-7qCk");
+}
+
+/* Submitted, or 0x80940005, which LncUtil returns for titles it starts anyway. */
+static bool launch_taken(int result) { return result >= 0 || (uint32_t)result == 0x80940005; }
+
+int launch_title(const char *title_id, log_t *log, char *error, size_t size) {
+  launch_ctx_t ctx = {0};
+  int user = -1;
+  int result;
+
+  if (!launch_valid_title_id(title_id)) {
+    snprintf(error, size, "invalid title id");
+    return -1;
+  }
+  pthread_once(&g_lnc_once, lnc_init);
+  if (!sceUserServiceGetForegroundUser(&user) && user >= 0) {
+    ctx.size = sizeof(ctx);
+    ctx.user_id = user;
+  } else {
+    user = -1;
+  }
+
+  if (g_lnc_launch) {
+    result = g_lnc_launch(title_id, NULL, user >= 0 ? &ctx : NULL);
+    if (log) {
+      log_printf(log, "launch %s: sceLncUtilLaunchApp: 0x%x", title_id, (unsigned)result);
+    }
+    if (launch_taken(result)) {
+      return 0;
+    }
+  }
+  result = sceSystemServiceLaunchApp(title_id, NULL, user >= 0 ? &ctx : NULL);
+  if (log) {
+    log_printf(log, "launch %s: sceSystemServiceLaunchApp: 0x%x", title_id, (unsigned)result);
+  }
+  if (result >= 0) {
+    return 0;
+  }
+  snprintf(error, size, "launch failed (0x%x)", (unsigned)result);
+  return -1;
+}
+
+#endif

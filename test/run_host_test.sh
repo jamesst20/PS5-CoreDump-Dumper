@@ -18,7 +18,7 @@ clang -std=gnu11 -O1 -g -Wall -Wextra -DHOST_TEST \
   -I"$here/src" -o "$tmp/dumper" \
   "$here"/src/main.c "$here"/src/dump.c "$here"/src/dumper.c "$here"/src/fs.c \
   "$here"/src/instance.c "$here"/src/klog.c "$here"/src/log.c \
-  "$here"/src/notify.c "$here"/src/util.c "$here/test/host_stubs.c"
+  "$here"/src/launch.c "$here"/src/notify.c "$here"/src/util.c "$here/test/host_stubs.c"
 
 "$tmp/dumper" >"$tmp/run.log" 2>&1 &
 pid=$!

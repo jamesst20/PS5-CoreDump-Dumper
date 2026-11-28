@@ -14,6 +14,7 @@
 #include "dumper.h"
 #include "instance.h"
 #include "klog.h"
+#include "launch.h"
 #include "log.h"
 #include "notify.h"
 #include "util.h"
@@ -52,6 +53,10 @@ int main(void) {
   bool web_ok = false;
   char ip[64] = "";
   char message[160];
+
+#ifdef HOST_TEST
+  launch_self_check();
+#endif
 
   if (mkdir(DUMPER_OUT_ROOT, DUMPER_MODE_DIR) && errno != EEXIST) {
     fprintf(stderr, "coredump-dumper: mkdir %s: %s\n", DUMPER_OUT_ROOT, strerror(errno));
