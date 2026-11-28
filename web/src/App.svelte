@@ -3,8 +3,15 @@
   import { onMount } from 'svelte';
   import DebugTab from './DebugTab.svelte';
 
+  const SECTIONS = ['dumps', 'logs', 'debug'];
+
+  function sectionFromPath() {
+    const name = location.pathname.split('/').filter(Boolean)[0] ?? '';
+    return SECTIONS.includes(name) ? name : 'dumps';
+  }
+
   let dumps = $state([]);
-  let tab = $state('dumps');
+  let tab = $state(sectionFromPath());
   let version = $state('');
   let systemLog = $state('');
   let systemLogLoading = $state(false);
@@ -72,13 +79,22 @@
     systemLogLoading = false;
   }
 
-  async function selectSection(section) {
+  async function showSection(section) {
     tab = section;
     if (section === 'dumps') {
       await loadDumps();
     } else if (section === 'logs') {
       await loadSystemLog();
+    } else {
+      await debugTab?.refresh();
     }
+  }
+
+  async function selectSection(section) {
+    if (tab !== section) {
+      history.pushState(null, '', `/${section}`);
+    }
+    await showSection(section);
   }
 
   async function refreshActive() {
@@ -132,8 +148,13 @@
   }
 
   onMount(() => {
+    const initial = sectionFromPath();
+    history.replaceState(null, '', `/${initial}`);
     loadVersion();
-    loadDumps();
+    showSection(initial);
+    const onPopState = () => showSection(sectionFromPath());
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   });
 </script>
 
