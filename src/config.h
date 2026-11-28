@@ -18,6 +18,16 @@
 #define DUMPER_KLOG_PATH "/dev/klog"
 #endif
 
+/* ampr-emu-ng run recordings: one directory per game run. */
+#ifndef DUMPER_DUMPS_ROOT
+#define DUMPER_DUMPS_ROOT DUMPER_OUT_ROOT "/coredumps"
+#endif
+#ifndef DUMPER_RUNS_ROOT
+#define DUMPER_RUNS_ROOT DUMPER_OUT_ROOT "/runs"
+#endif
+#define DUMPER_RUN_INTERVAL_MS 2000
+#define DUMPER_RUN_EXTRA_EVERY 15
+
 /* The kernel keeps 19 characters.  The .elf suffix makes Payload Manager
  * list this as a user process. */
 #define DUMPER_INSTANCE_NAME "coredump-dump.elf"

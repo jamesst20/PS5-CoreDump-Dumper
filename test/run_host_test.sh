@@ -43,7 +43,7 @@ rm -rf "$crash"
 printf 'line after disappearance\n' >>"$klog"
 sleep 4
 
-dest="$out/TEST00001_1234567890"
+dest="$out/coredumps/TEST00001_1234567890"
 [ -f "$dest/dump.prosperodmp" ] || { echo "FAIL: dump missing"; exit 1; }
 [ -f "$dest/notes.txt" ] || { echo "FAIL: notes missing"; exit 1; }
 [ -f "$dest/video.webm" ] || { echo "FAIL: video missing"; exit 1; }
@@ -66,7 +66,7 @@ sleep 0.3
 rm -rf "$crash2"
 sleep 2
 
-dest2="$out/TEST00002_2234567890"
+dest2="$out/coredumps/TEST00002_2234567890"
 [ -f "$dest2/never.prosperodmp.tmp" ] || { echo "FAIL: unrenamed tmp missing"; exit 1; }
 [ "$(stat -c %s "$dest2/never.prosperodmp.tmp" 2>/dev/null || stat -f %z "$dest2/never.prosperodmp.tmp")" = "5000000" ] \
   || { echo "FAIL: unrenamed tmp truncated"; exit 1; }
@@ -81,7 +81,7 @@ sleep 0.4
 rm -rf "$crash3"
 sleep 2
 
-dest3="$out/TEST00003_3234567890"
+dest3="$out/coredumps/TEST00003_3234567890"
 [ -f "$dest3/late.txt" ] || { echo "FAIL: late file missing"; exit 1; }
 
 # Fourth crash: still growing while the folder is deleted.  An open fd keeps
@@ -101,7 +101,7 @@ rm -rf "$crash4"
 wait $writer
 sleep 2
 
-dest4="$out/TEST00004_4234567890"
+dest4="$out/coredumps/TEST00004_4234567890"
 [ -f "$dest4/growing.prosperodmp.tmp" ] || { echo "FAIL: growing file missing"; exit 1; }
 [ "$(stat -c %s "$dest4/growing.prosperodmp.tmp" 2>/dev/null || stat -f %z "$dest4/growing.prosperodmp.tmp")" = "10000000" ] \
   || { echo "FAIL: growing file truncated"; exit 1; }

@@ -32,6 +32,7 @@
 #include "fs.h"
 #include "launch.h"
 #include "log.h"
+#include "recorder.h"
 #include "util.h"
 #include "web_assets.h"
 #include "web_debug.h"
@@ -45,6 +46,7 @@
 #define LOG_READ_MAX (4u * 1024u * 1024u)
 #define COPY_MAX (64u * 1024u)
 #define WEB_THREAD_STACK (512u * 1024u)
+#define RUN_NAME_MAX 64
 
 /* Set by web_start; launch attempts are logged to dumper.log. */
 static log_t *web_log;
@@ -288,7 +290,7 @@ static void emit_items(web_buf_t *json, const char *name) {
   struct dirent *entry;
   bool first = true;
 
-  snprintf(path, sizeof(path), "%s/%s", DUMPER_OUT_ROOT, name);
+  snprintf(path, sizeof(path), "%s/%s", DUMPER_DUMPS_ROOT, name);
   if (!(dir = opendir(path))) {
     return;
   }
@@ -316,7 +318,7 @@ static dump_entry_t *collect_dumps(size_t *count_out) {
   dump_entry_t *entries = NULL;
   size_t count = 0;
   size_t cap = 0;
-  DIR *root = opendir(DUMPER_OUT_ROOT);
+  DIR *root = opendir(DUMPER_DUMPS_ROOT);
   struct dirent *entry;
 
   *count_out = 0;
@@ -332,7 +334,7 @@ static dump_entry_t *collect_dumps(size_t *count_out) {
     if (entry->d_name[0] == '.' || !web_valid_name(entry->d_name)) {
       continue;
     }
-    snprintf(path, sizeof(path), "%s/%s", DUMPER_OUT_ROOT, entry->d_name);
+    snprintf(path, sizeof(path), "%s/%s", DUMPER_DUMPS_ROOT, entry->d_name);
     if (stat(path, &statbuf) || !S_ISDIR(statbuf.st_mode)) {
       continue;
     }
@@ -418,13 +420,13 @@ static void api_logs(int fd) {
   for (size_t i = 0; i < count; i++) {
     char full[PATH_MAX];
 
-    snprintf(full, sizeof(full), "%s/%s/_klog.txt", DUMPER_OUT_ROOT, entries[i].name);
+    snprintf(full, sizeof(full), "%s/%s/_klog.txt", DUMPER_DUMPS_ROOT, entries[i].name);
     if (!stat(full, &statbuf) && S_ISREG(statbuf.st_mode)) {
       web_buf_puts(&json, first ? "" : ",");
       first = false;
       web_buf_printf(&json, "{\"name\":\"%s/_klog.txt\",\"bytes\":%lld}", entries[i].name, (long long)statbuf.st_size);
     }
-    snprintf(full, sizeof(full), "%s/%s/_manifest.txt", DUMPER_OUT_ROOT, entries[i].name);
+    snprintf(full, sizeof(full), "%s/%s/_manifest.txt", DUMPER_DUMPS_ROOT, entries[i].name);
     if (!stat(full, &statbuf) && S_ISREG(statbuf.st_mode)) {
       web_buf_puts(&json, first ? "" : ",");
       first = false;
@@ -461,7 +463,7 @@ static void api_log(int fd, const char *query) {
       web_send_text(fd, 400, "Bad Request", "invalid log name\n");
       return;
     }
-    snprintf(path, sizeof(path), "%s/%s/%s", DUMPER_OUT_ROOT, name, file);
+    snprintf(path, sizeof(path), "%s/%s/%s", DUMPER_DUMPS_ROOT, name, file);
   }
 
   int log_fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -526,7 +528,7 @@ static int remove_tree(const char *path) {
   return result;
 }
 
-static void api_delete(int fd, const char *name) {
+static void api_delete(int fd, const char *root, const char *name) {
   char path[PATH_MAX];
   web_buf_t json = {0};
 
@@ -534,9 +536,9 @@ static void api_delete(int fd, const char *name) {
     web_send_text(fd, 400, "Bad Request", "invalid name\n");
     return;
   }
-  snprintf(path, sizeof(path), "%s/%s", DUMPER_OUT_ROOT, name);
+  snprintf(path, sizeof(path), "%s/%s", root, name);
   if (remove_tree(path)) {
-    web_send_text(fd, 500, "Internal Server Error", "cannot delete coredump\n");
+    web_send_text(fd, 500, "Internal Server Error", "cannot delete\n");
     return;
   }
   web_buf_puts(&json, "{\"ok\":true}");
@@ -574,50 +576,71 @@ static void tar_header(unsigned char *header, const char *directory, const tar_e
   memcpy(header + 148, text, 7);
 }
 
-static tar_entry_t *collect_tar(const char *directory, size_t *count_out, bool skip_video) {
+static bool collect_tar_dir(const char *root, const char *directory, const char *relative, tar_entry_t **list, size_t *count,
+                            size_t *cap, bool skip_video) {
   char path[PATH_MAX];
   DIR *dir;
   struct dirent *entry;
-  tar_entry_t *files = NULL;
-  size_t count = 0;
-  size_t cap = 0;
+  bool ok = true;
 
-  *count_out = 0;
-  snprintf(path, sizeof(path), "%s/%s", DUMPER_OUT_ROOT, directory);
+  snprintf(path, sizeof(path), "%s/%s", root, directory);
   if (!(dir = opendir(path))) {
-    return NULL;
+    return false;
   }
   while ((entry = readdir(dir))) {
     char full[PATH_MAX];
+    char name[NAME_MAX + 1];
     struct stat statbuf;
 
     if (entry->d_name[0] == '.') {
       continue;
     }
+    if (relative[0]) {
+      snprintf(name, sizeof(name), "%s/%s", relative, entry->d_name);
+    } else {
+      strlcpy(name, entry->d_name, sizeof(name));
+    }
     snprintf(full, sizeof(full), "%s/%s", path, entry->d_name);
-    if (stat(full, &statbuf) || !S_ISREG(statbuf.st_mode)) {
+    if (stat(full, &statbuf)) {
       continue;
     }
-    if (skip_video && fs_looks_like_video(entry->d_name)) {
-      continue;
-    }
-    if (count == cap) {
-      cap = cap ? cap * 2 : 16;
-      tar_entry_t *grown = realloc(files, cap * sizeof(*files));
-      if (!grown) {
-        free(files);
-        closedir(dir);
-        return NULL;
+    if (S_ISDIR(statbuf.st_mode)) {
+      char sub[PATH_MAX];
+      snprintf(sub, sizeof(sub), "%s/%s", directory, entry->d_name);
+      if (!collect_tar_dir(root, sub, name, list, count, cap, skip_video)) {
+        ok = false;
       }
-      files = grown;
+      continue;
     }
-    memset(&files[count], 0, sizeof(files[count]));
-    strlcpy(files[count].name, entry->d_name, sizeof(files[count].name));
-    files[count].bytes = statbuf.st_size;
-    files[count].mtime = statbuf.st_mtime;
-    count++;
+    if (!S_ISREG(statbuf.st_mode) || (skip_video && fs_looks_like_video(entry->d_name))) {
+      continue;
+    }
+    if (*count == *cap) {
+      *cap = *cap ? *cap * 2 : 16;
+      tar_entry_t *grown = realloc(*list, *cap * sizeof(**list));
+      if (!grown) {
+        ok = false;
+        break;
+      }
+      *list = grown;
+    }
+    memset(&(*list)[*count], 0, sizeof(**list));
+    strlcpy((*list)[*count].name, name, sizeof((*list)[*count].name));
+    (*list)[*count].bytes = statbuf.st_size;
+    (*list)[*count].mtime = statbuf.st_mtime;
+    (*count)++;
   }
   closedir(dir);
+  return ok;
+}
+
+static tar_entry_t *collect_tar(const char *root, const char *directory, size_t *count_out, bool skip_video) {
+  tar_entry_t *files = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+
+  *count_out = 0;
+  collect_tar_dir(root, directory, "", &files, &count, &cap, skip_video);
   *count_out = count;
   return files;
 }
@@ -648,7 +671,7 @@ static bool stream_file(int fd, const char *path, off_t expected) {
   return ok;
 }
 
-static void download_dump(int fd, const char *name, const char *query) {
+static void download_dump(int fd, const char *root, const char *name, const char *query) {
   size_t count;
   tar_entry_t *files;
   unsigned long long total = 1024; /* two zero blocks terminate the archive */
@@ -659,12 +682,12 @@ static void download_dump(int fd, const char *name, const char *query) {
   struct stat statbuf;
 
   skip_video = web_query_value(query, "novideo", flag, sizeof(flag)) && strcmp(flag, "0");
-  snprintf(path, sizeof(path), "%s/%s", DUMPER_OUT_ROOT, name);
+  snprintf(path, sizeof(path), "%s/%s", root, name);
   if (!web_valid_name(name) || stat(path, &statbuf) || !S_ISDIR(statbuf.st_mode)) {
-    web_send_text(fd, 404, "Not Found", "coredump not found\n");
+    web_send_text(fd, 404, "Not Found", "not found\n");
     return;
   }
-  files = collect_tar(name, &count, skip_video);
+  files = collect_tar(root, name, &count, skip_video);
   for (size_t i = 0; i < count; i++) {
     total += 512 + ((unsigned long long)files[i].bytes + 511) / 512 * 512;
   }
@@ -676,7 +699,7 @@ static void download_dump(int fd, const char *name, const char *query) {
   for (size_t i = 0; i < count && ok; i++) {
     unsigned char header[512];
     tar_header(header, name, &files[i]);
-    snprintf(path, sizeof(path), "%s/%s/%s", DUMPER_OUT_ROOT, name, files[i].name);
+    snprintf(path, sizeof(path), "%s/%s/%s", root, name, files[i].name);
     ok = send_all(fd, header, sizeof(header)) && stream_file(fd, path, files[i].bytes);
     if (ok && files[i].bytes % 512) {
       unsigned char padding[512] = {0};
@@ -690,7 +713,7 @@ static void download_dump(int fd, const char *name, const char *query) {
   free(files);
 }
 
-static void download_file(int fd, const char *name, const char *file) {
+static void download_file(int fd, const char *root, const char *name, const char *file) {
   char path[PATH_MAX];
   char extra[NAME_MAX + 64];
   struct stat statbuf;
@@ -699,7 +722,7 @@ static void download_file(int fd, const char *name, const char *file) {
     web_send_text(fd, 400, "Bad Request", "invalid name\n");
     return;
   }
-  snprintf(path, sizeof(path), "%s/%s/%s", DUMPER_OUT_ROOT, name, file);
+  snprintf(path, sizeof(path), "%s/%s/%s", root, name, file);
   int handle = open(path, O_RDONLY | O_CLOEXEC);
   if (handle < 0 || fstat(handle, &statbuf) || !S_ISREG(statbuf.st_mode)) {
     if (handle >= 0) {
@@ -750,6 +773,224 @@ static void api_running(int fd) {
     web_buf_puts(&json, "{\"title_id\":null}");
   }
   web_send_buffer(fd, 200, "OK", "application/json", &json);
+}
+
+typedef struct {
+  char name[NAME_MAX + 1];
+  char title[32];
+  char build[160];
+  long long start;
+  long long end;
+  unsigned samples;
+  off_t bytes;
+  int files;
+} run_entry_t;
+
+static void json_string_field(const char *json, const char *key, char *out, size_t size) {
+  char needle[32];
+  const char *found;
+  const char *close;
+  size_t length;
+
+  out[0] = '\0';
+  snprintf(needle, sizeof(needle), "\"%s\":\"", key);
+  if (!(found = strstr(json, needle))) {
+    return;
+  }
+  found += strlen(needle);
+  close = strchr(found, '"');
+  length = close ? (size_t)(close - found) : strlen(found);
+  if (length >= size) {
+    length = size - 1;
+  }
+  memcpy(out, found, length);
+  out[length] = '\0';
+}
+
+static long long json_number_field(const char *json, const char *key) {
+  char needle[32];
+  const char *found;
+
+  snprintf(needle, sizeof(needle), "\"%s\":", key);
+  if (!(found = strstr(json, needle))) {
+    return 0;
+  }
+  return strtoll(found + strlen(needle), NULL, 10);
+}
+
+static int compare_runs(const void *left, const void *right) {
+  const run_entry_t *a = left;
+  const run_entry_t *b = right;
+
+  if (a->start != b->start) {
+    return a->start < b->start ? 1 : -1;
+  }
+  return strcmp(a->name, b->name);
+}
+
+static void api_runs(int fd) {
+  char active[RUN_NAME_MAX];
+  bool running = recorder_active(active, sizeof(active));
+  run_entry_t *entries = NULL;
+  size_t count = 0;
+  size_t cap = 0;
+  DIR *root = opendir(DUMPER_RUNS_ROOT);
+  struct dirent *entry;
+  web_buf_t json = {0};
+
+  if (root) {
+    while ((entry = readdir(root))) {
+      char path[PATH_MAX];
+      char summary[1024] = "";
+      struct stat statbuf;
+      FILE *file;
+      DIR *dir;
+      struct dirent *item;
+
+      if (entry->d_name[0] == '.' || !web_valid_name(entry->d_name)) {
+        continue;
+      }
+      snprintf(path, sizeof(path), "%s/%s", DUMPER_RUNS_ROOT, entry->d_name);
+      if (stat(path, &statbuf) || !S_ISDIR(statbuf.st_mode)) {
+        continue;
+      }
+      if (count == cap) {
+        cap = cap ? cap * 2 : 16;
+        run_entry_t *grown = realloc(entries, cap * sizeof(*entries));
+        if (!grown) {
+          free(entries);
+          entries = NULL;
+          count = 0;
+          break;
+        }
+        entries = grown;
+      }
+      run_entry_t *item_entry = &entries[count];
+      memset(item_entry, 0, sizeof(*item_entry));
+      strlcpy(item_entry->name, entry->d_name, sizeof(item_entry->name));
+      snprintf(path, sizeof(path), "%s/%s/run.json", DUMPER_RUNS_ROOT, entry->d_name);
+      if ((file = fopen(path, "r"))) {
+        size_t got = fread(summary, 1, sizeof(summary) - 1, file);
+        summary[got] = '\0';
+        fclose(file);
+      }
+      json_string_field(summary, "title", item_entry->title, sizeof(item_entry->title));
+      json_string_field(summary, "build", item_entry->build, sizeof(item_entry->build));
+      item_entry->start = json_number_field(summary, "start");
+      item_entry->end = json_number_field(summary, "end");
+      item_entry->samples = (unsigned)json_number_field(summary, "samples");
+      snprintf(path, sizeof(path), "%s/%s", DUMPER_RUNS_ROOT, entry->d_name);
+      if ((dir = opendir(path))) {
+        while ((item = readdir(dir))) {
+          char full[PATH_MAX];
+          struct stat file_stat;
+
+          if (item->d_name[0] == '.') {
+            continue;
+          }
+          snprintf(full, sizeof(full), "%s/%s", path, item->d_name);
+          if (stat(full, &file_stat) || !S_ISREG(file_stat.st_mode)) {
+            continue;
+          }
+          item_entry->bytes += file_stat.st_size;
+          item_entry->files++;
+        }
+        closedir(dir);
+      }
+      count++;
+    }
+    closedir(root);
+  }
+  if (count > 1) {
+    qsort(entries, count, sizeof(*entries), compare_runs);
+  }
+
+  web_buf_puts(&json, "{\"active\":");
+  if (running) {
+    web_buf_json(&json, active);
+  } else {
+    web_buf_puts(&json, "null");
+  }
+  web_buf_puts(&json, ",\"runs\":[");
+  for (size_t i = 0; i < count; i++) {
+    web_buf_puts(&json, i ? ",{\"name\":" : "{\"name\":");
+    web_buf_json(&json, entries[i].name);
+    web_buf_puts(&json, ",\"title\":");
+    web_buf_json(&json, entries[i].title);
+    web_buf_puts(&json, ",\"build\":");
+    web_buf_json(&json, entries[i].build);
+    web_buf_printf(&json, ",\"start\":%lld,\"end\":%lld,\"samples\":%u,\"bytes\":%lld,\"files\":%d}", entries[i].start,
+                   entries[i].end, entries[i].samples, (long long)entries[i].bytes, entries[i].files);
+  }
+  web_buf_puts(&json, "]}");
+  free(entries);
+  web_send_buffer(fd, 200, "OK", "application/json", &json);
+}
+
+static void api_marker(int fd, const char *query) {
+  char text[256];
+
+  if (!web_query_value(query, "text", text, sizeof(text)) || !text[0]) {
+    web_send_text(fd, 400, "Bad Request", "missing text\n");
+    return;
+  }
+  if (recorder_marker(text)) {
+    web_send_text(fd, 409, "Conflict", "no run is active\n");
+    return;
+  }
+  web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+}
+
+static void api_run_start(int fd) {
+  int result = recorder_begin();
+
+  if (result == -2) {
+    web_send_text(fd, 409, "Conflict", "a run is already active\n");
+  } else if (result) {
+    web_send_text(fd, 409, "Conflict", "the ampr debug build does not answer on port 9090\n");
+  } else {
+    web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+  }
+}
+
+static void api_run_stop(int fd) {
+  if (recorder_end()) {
+    web_send_text(fd, 409, "Conflict", "no run is active\n");
+    return;
+  }
+  web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+}
+
+static void api_marker_delete(int fd, const char *name, const char *query) {
+  char value[16];
+  unsigned long index;
+
+  if (!web_valid_name(name)) {
+    web_send_text(fd, 400, "Bad Request", "invalid name\n");
+    return;
+  }
+  if (!web_query_value(query, "index", value, sizeof(value))) {
+    web_send_text(fd, 400, "Bad Request", "missing index\n");
+    return;
+  }
+  index = strtoul(value, NULL, 10);
+  if (recorder_marker_delete(name, (unsigned)index)) {
+    web_send_text(fd, 404, "Not Found", "marker not found\n");
+    return;
+  }
+  web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+}
+
+static void api_run_metrics(int fd, const char *name) {
+  char *text = NULL;
+  size_t length = 0;
+
+  if (!web_valid_name(name) || recorder_run_metrics(name, &text, &length)) {
+    web_send_text(fd, 404, "Not Found", "run not found\n");
+    return;
+  }
+  web_send_reply(fd, 200, "OK", "text/plain; charset=utf-8", NULL, text, length);
+  free(text);
 }
 
 static void api_close(int fd, const char *title_id) {
@@ -838,15 +1079,58 @@ static void handle_api(int fd, const char *method, const char *path, const char 
     if (count >= 3) {
       const char *name = segments[2];
       if (remove && count == 3) {
-        api_delete(fd, name);
+        api_delete(fd, DUMPER_DUMPS_ROOT, name);
         return;
       }
       if (get && count == 3) {
-        download_dump(fd, name, query);
+        download_dump(fd, DUMPER_DUMPS_ROOT, name, query);
         return;
       }
       if (get && count == 4) {
-        download_file(fd, name, segments[3]);
+        download_file(fd, DUMPER_DUMPS_ROOT, name, segments[3]);
+        return;
+      }
+    }
+  }
+  if (!strcmp(segments[1], "runs")) {
+    if (get && count == 2) {
+      api_runs(fd);
+      return;
+    }
+    if (count >= 3) {
+      if (post && count == 3) {
+        if (!strcmp(segments[2], "marker")) {
+          api_marker(fd, query);
+          return;
+        }
+        if (!strcmp(segments[2], "start")) {
+          api_run_start(fd);
+          return;
+        }
+        if (!strcmp(segments[2], "stop")) {
+          api_run_stop(fd);
+          return;
+        }
+      }
+      if (remove && count == 4 && !strcmp(segments[3], "markers")) {
+        api_marker_delete(fd, segments[2], query);
+        return;
+      }
+      if (get && count == 4 && !strcmp(segments[3], "metrics.log")) {
+        api_run_metrics(fd, segments[2]);
+        return;
+      }
+      const char *name = segments[2];
+      if (remove && count == 3) {
+        api_delete(fd, DUMPER_RUNS_ROOT, name);
+        return;
+      }
+      if (get && count == 3) {
+        download_dump(fd, DUMPER_RUNS_ROOT, name, query);
+        return;
+      }
+      if (get && count == 4) {
+        download_file(fd, DUMPER_RUNS_ROOT, name, segments[3]);
         return;
       }
     }
@@ -883,7 +1167,8 @@ static void handle_request(int fd, char *request, bool csrf) {
   if (!strncmp(target, "/api/debug", 10) && (!target[10] || target[10] == '/')) {
     web_debug_route(fd, method, target, query, csrf);
   } else if (!strncmp(target, "/api/", 5)) {
-    if (!strcmp(method, "POST") && strncmp(target, "/api/launch/", 12) && strncmp(target, "/api/close/", 11)) {
+    if (!strcmp(method, "POST") && strncmp(target, "/api/launch/", 12) && strncmp(target, "/api/close/", 11) &&
+        strncmp(target, "/api/runs/", 10)) {
       web_send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
     } else {
       handle_api(fd, method, target, query);

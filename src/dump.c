@@ -12,9 +12,9 @@
 
 void dump_dest_path(char *path, size_t size, const dump_t *dump, const char *name) {
   if (name) {
-    snprintf(path, size, "%s/%s/%s", DUMPER_OUT_ROOT, dump->name, name);
+    snprintf(path, size, "%s/%s/%s", DUMPER_DUMPS_ROOT, dump->name, name);
   } else {
-    snprintf(path, size, "%s/%s", DUMPER_OUT_ROOT, dump->name);
+    snprintf(path, size, "%s/%s", DUMPER_DUMPS_ROOT, dump->name);
   }
 }
 

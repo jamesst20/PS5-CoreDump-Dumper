@@ -32,6 +32,8 @@ while a large dump is still being copied.
   source folder during a large dump.
 - Runs unattended in the background and requires no interaction.
 - Includes an ampr-emu-ng debug tab (9090 pages, trace, crash capture and one-click log download).
+- Records the ampr-emu-ng debug build's counters for a whole game run, with markers and a
+  per-interval chart (port 9090 must answer).
 
 ## Usage
 
@@ -81,6 +83,14 @@ DELETE /api/dumps/<name>          delete the dump
 POST   /api/launch/<TitleID>      start an installed game
 POST   /api/close/<TitleID>       stop the running game
 GET    /api/running               title id of the running game, or null
+GET    /api/runs                  list ampr-emu-ng run recordings
+GET    /api/runs/<name>           download a run as a tar archive
+GET    /api/runs/<name>/<file>    download one run file
+DELETE /api/runs/<name>           delete a run
+POST   /api/runs/start            start recording now
+POST   /api/runs/stop             stop the active run
+POST   /api/runs/marker?text=...  add a marker to the active run
+DELETE /api/runs/<name>/markers?index=N  delete one marker
 GET    /api/logs                  list available logs
 GET    /api/log?name=<path>       read a log
 ```
@@ -113,18 +123,33 @@ GET  /api/debug/logs.zip
 POST /api/debug/crash
 ```
 
+### Ampr-emu-ng runs
+
+The **Ampr-emu-ng - Runs** tab records `/metrics` while the debug build
+(`libSceAmpr-debug.sprx`) answers on port 9090. A run is started by hand (the
+button or `POST /api/runs/start`), samples every 2 s, and can be stopped by
+hand or ends when the game exits. Each run is stored under
+`/data/ps5-coredump-dumper/runs/<TitleID>_<Timestamp>/` with one
+`samples/<n>_<Timestamp>/metrics.txt` per sample, `markers.json`, `run.json`,
+and the latest `/fsfail`, `/queues`, `/threads` and `/modules` (written into the
+sample folder they were captured with). Add a marker while a run is active:
+
+```text
+POST /api/runs/marker?text=loading%20area
+```
+
 ## Coredump Storage
 
 Completed crashes are stored under:
 
 ```text
-/data/ps5-coredump-dumper/<TitleID>_<Timestamp>/
+/data/ps5-coredump-dumper/coredumps/<TitleID>_<Timestamp>/
 ```
 
 Example of a complete dump directory:
 
 ```text
-/data/ps5-coredump-dumper/PPSA00000_1794577085/
+/data/ps5-coredump-dumper/coredumps/PPSA00000_1794577085/
 ├── prosperocore-1794577085-0x00000068-eboot.bin.prosperodmp
 ├── prosperocore-1794577085-0x00000068-eboot.bin.prosperodmpmanifest
 ├── prosperocore-1794577085-0x00000068-eboot.bin-crash-screenshot.jpg

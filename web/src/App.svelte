@@ -1,17 +1,25 @@
 <!-- SPDX-License-Identifier: MIT -->
 <script>
   import { onMount } from 'svelte';
+  import AmprHeader from './AmprHeader.svelte';
   import DebugTab from './DebugTab.svelte';
+  import RunsTab from './RunsTab.svelte';
 
-  const SECTIONS = ['dumps', 'logs', 'debug'];
+  const SECTIONS = ['dumps', 'logs', 'runs', 'debug'];
 
   function sectionFromPath() {
     const name = location.pathname.split('/').filter(Boolean)[0] ?? '';
     return SECTIONS.includes(name) ? name : 'dumps';
   }
 
+  function runFromPath() {
+    const parts = location.pathname.split('/').filter(Boolean);
+    return parts[0] === 'runs' && parts[1] ? decodeURIComponent(parts[1]) : null;
+  }
+
   let dumps = $state([]);
   let tab = $state(sectionFromPath());
+  let runName = $state(runFromPath());
   let version = $state('');
   let systemLog = $state('');
   let systemLogLoading = $state(false);
@@ -20,10 +28,21 @@
   let expanded = $state('');
   let systemLogPane = $state();
   let debugTab = $state();
+  let runsTab = $state();
+  let amprTab = $state(tab === 'runs' ? 'runs' : 'debug');
+  let amprStatus = $state(null);
+
+  async function loadAmprStatus() {
+    try {
+      amprStatus = await request('/api/debug/status');
+    } catch {
+      amprStatus = null;
+    }
+  }
 
   let totalBytes = $derived(dumps.reduce((sum, dump) => sum + dump.bytes, 0));
   let sectionTitle = $derived(
-    tab === 'dumps' ? 'Coredumps' : tab === 'logs' ? 'System logs' : 'Ampr-emu-ng - Debug',
+    tab === 'dumps' ? 'Coredumps' : tab === 'logs' ? 'System logs' : 'Ampr-emu-ng',
   );
 
   // dumper.log is appended to, so open at the latest line.
@@ -81,26 +100,47 @@
 
   async function showSection(section) {
     tab = section;
+    runName = section === 'runs' ? runFromPath() : null;
+    if (section === 'runs' || section === 'debug') {
+      amprTab = section;
+      await loadAmprStatus();
+    }
     if (section === 'dumps') {
       await loadDumps();
     } else if (section === 'logs') {
       await loadSystemLog();
+    } else if (section === 'runs') {
+      await runsTab?.refresh();
     } else {
       await debugTab?.refresh();
     }
   }
 
   async function selectSection(section) {
-    if (tab !== section) {
+    if (section === 'runs' && tab === section && runName) {
+      history.pushState(null, '', '/runs');
+    } else if (tab !== section) {
       history.pushState(null, '', `/${section}`);
     }
     await showSection(section);
   }
 
+  function openRun(name) {
+    history.pushState(null, '', `/runs/${encodeURIComponent(name)}`);
+    runName = name;
+  }
+
+  function backToRuns() {
+    history.pushState(null, '', '/runs');
+    runName = null;
+  }
+
   async function refreshActive() {
     busy = true;
     if (tab === 'debug') {
-      await debugTab?.refresh();
+      await Promise.all([debugTab?.refresh(), loadAmprStatus()]);
+    } else if (tab === 'runs') {
+      await Promise.all([runsTab?.refresh(), loadAmprStatus()]);
     } else if (tab === 'logs') {
       await loadSystemLog();
     } else {
@@ -127,8 +167,9 @@
   }
 
   function navClass(section) {
+    const active = section === 'ampr' ? tab === 'debug' || tab === 'runs' : tab === section;
     return `flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm transition-colors ${
-      tab === section ? 'bg-primary text-primary-content' : 'text-base-content/80 hover:bg-base-200'
+      active ? 'bg-primary text-primary-content' : 'text-base-content/80 hover:bg-base-200'
     }`;
   }
 
@@ -149,12 +190,23 @@
 
   onMount(() => {
     const initial = sectionFromPath();
-    history.replaceState(null, '', `/${initial}`);
+    const parts = location.pathname.split('/').filter(Boolean);
+    if (!parts[0] || !SECTIONS.includes(parts[0])) {
+      history.replaceState(null, '', '/dumps');
+    }
     loadVersion();
     showSection(initial);
     const onPopState = () => showSection(sectionFromPath());
+    const statusTimer = setInterval(() => {
+      if (tab === 'debug' || tab === 'runs') {
+        loadAmprStatus();
+      }
+    }, 5000);
     window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      clearInterval(statusTimer);
+    };
   });
 </script>
 
@@ -187,11 +239,11 @@
         <span>Coredumps</span>
         <span class="ml-auto rounded-full px-1.5 py-0.5 text-[10px] {tab === 'dumps' ? 'bg-primary-content/20' : 'bg-base-200'}">{dumps.length}</span>
       </button>
-      <button class={navClass('debug')} onclick={() => selectSection('debug')}>
+      <button class={navClass('ampr')} onclick={() => selectSection(amprTab)}>
         <svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
           <path d="M3 12h4l2-7 4 14 2-7h6" />
         </svg>
-        <span>Ampr-emu-ng - Debug</span>
+        <span>Ampr-emu-ng</span>
       </button>
     </nav>
 
@@ -211,19 +263,33 @@
   <main class="min-w-0 flex-1">
     <div class="mx-auto flex max-w-6xl flex-col gap-4 px-4 py-6 lg:px-8">
       <div class="flex items-center justify-between gap-3">
-        <h2 class="text-lg font-semibold">{sectionTitle}</h2>
-        <button class="btn btn-sm btn-ghost" onclick={refreshActive} disabled={busy}>
-          {#if busy}
-            <span class="loading loading-spinner loading-xs"></span>
-          {:else}
-            <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-              <path d="M20 11a8 8 0 1 0-2.3 5.7" />
-              <path d="M20 4v7h-7" />
-            </svg>
-          {/if}
-          Refresh
-        </button>
+        {#if tab !== 'debug' && tab !== 'runs'}
+          <h2 class="text-lg font-semibold">{sectionTitle}</h2>
+          <button class="btn btn-sm btn-ghost" onclick={refreshActive} disabled={busy}>
+            {#if busy}
+              <span class="loading loading-spinner loading-xs"></span>
+            {:else}
+              <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M20 11a8 8 0 1 0-2.3 5.7" />
+                <path d="M20 4v7h-7" />
+              </svg>
+            {/if}
+            Refresh
+          </button>
+        {/if}
       </div>
+
+      {#if tab === 'debug' || tab === 'runs'}
+        <AmprHeader status={amprStatus} busy={busy} onRefresh={refreshActive} />
+        <div role="tablist" class="tabs tabs-border">
+          <button role="tab" class="tab" class:tab-active={tab === 'debug'} onclick={() => selectSection('debug')}>
+            Debug
+          </button>
+          <button role="tab" class="tab" class:tab-active={tab === 'runs'} onclick={() => selectSection('runs')}>
+            Runs
+          </button>
+        </div>
+      {/if}
 
       {#if error}
         <div class="alert alert-error text-sm">
@@ -365,6 +431,8 @@
                 (systemLogLoading ? 'Loading…' : 'No system log yet.')}</pre>
           </div>
         </div>
+      {:else if tab === 'runs'}
+        <RunsTab bind:this={runsTab} name={runName} onOpen={openRun} onBack={backToRuns} status={amprStatus} />
       {:else}
         <DebugTab bind:this={debugTab} onShowDumps={onShowDumps} />
       {/if}

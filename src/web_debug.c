@@ -22,6 +22,7 @@
 #include <sys/types.h>
 
 #include "config.h"
+#include "launch.h"
 #include "web_util.h"
 
 #ifndef PATH_MAX
@@ -180,6 +181,22 @@ static bool http_get(unsigned short port, const char *path, http_result_t *resul
   return ok;
 }
 
+/* GET a page from the debug build's 9090 server (loopback). */
+bool web_debug_get(const char *path, char **body, size_t *length) {
+  http_result_t result = {0};
+  bool ok = http_get(AMPR_PORT, path, &result, 1500) && result.status == 200;
+
+  *body = NULL;
+  *length = 0;
+  if (ok) {
+    *body = result.body;
+    *length = result.length;
+    result.body = NULL;
+  }
+  free(result.body);
+  return ok;
+}
+
 /* Fire and forget: /crash kills the game before it answers. */
 static void http_fire(unsigned short port, const char *path) {
   int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -259,6 +276,54 @@ static void first_line(const char *text, char *out, size_t cap) {
   out[i] = '\0';
 }
 
+/* First titleName in param.json, with the common JSON escapes unfolded. */
+static bool extract_title_name(const char *json, char *out, size_t size) {
+  const char *key = strstr(json, "\"titleName\"");
+  const char *value;
+  size_t length = 0;
+
+  if (!key || !(value = strchr(key, ':')) || !(value = strchr(value, '"'))) {
+    return false;
+  }
+  for (value++; *value && *value != '"' && length + 1 < size; value++) {
+    if (*value == '\\' && value[1]) {
+      value++;
+      out[length++] = *value == 'n' || *value == 't' ? ' ' : *value;
+    } else {
+      out[length++] = *value;
+    }
+  }
+  out[length] = '\0';
+  return length > 0;
+}
+
+static bool read_title_name(const char *title_id, char *out, size_t size) {
+  char path[PATH_MAX];
+  char *buffer;
+  FILE *file;
+  size_t length;
+  bool found;
+
+  snprintf(path, sizeof(path), "/user/appmeta/%s/param.json", title_id);
+  if (!(file = fopen(path, "r"))) {
+    snprintf(path, sizeof(path), "/user/app/%s/sce_sys/param.json", title_id);
+    if (!(file = fopen(path, "r"))) {
+      return false;
+    }
+  }
+  buffer = malloc(65536);
+  if (!buffer) {
+    fclose(file);
+    return false;
+  }
+  length = fread(buffer, 1, 65535, file);
+  buffer[length] = '\0';
+  fclose(file);
+  found = extract_title_name(buffer, out, size);
+  free(buffer);
+  return found;
+}
+
 static bool require_csrf(int fd, bool csrf) {
   if (csrf) {
     return true;
@@ -270,11 +335,21 @@ static bool require_csrf(int fd, bool csrf) {
 static void debug_status(int fd) {
   web_buf_t json = {0};
   char build[256] = "";
+  char game[16] = "";
+  char title_name[128] = "";
   http_result_t probe = {0};
   bool ampr = http_get(AMPR_PORT, "/metrics", &probe, 1500);
+  bool running = launch_running_title(game, sizeof(game));
+
+  if (running) {
+    read_title_name(game, title_name, sizeof(title_name));
+  }
 
   if (ampr) {
     first_line(probe.body, build, sizeof(build));
+    if (!strncmp(build, "build ", 6)) {
+      memmove(build, build + 6, strlen(build + 6) + 1);
+    }
   }
   free(probe.body);
 
@@ -282,7 +357,19 @@ static void debug_status(int fd) {
   web_buf_puts(&json, ampr ? "true" : "false");
   web_buf_puts(&json, ",\"build\":");
   web_buf_json(&json, build);
-  web_buf_puts(&json, "},\"trace\":");
+  web_buf_puts(&json, "},\"game\":");
+  if (running) {
+    web_buf_json(&json, game);
+  } else {
+    web_buf_puts(&json, "null");
+  }
+  web_buf_puts(&json, ",\"title_name\":");
+  if (title_name[0]) {
+    web_buf_json(&json, title_name);
+  } else {
+    web_buf_puts(&json, "null");
+  }
+  web_buf_puts(&json, ",\"trace\":");
   append_file_json(&json, "/data/ampr_emu_trace.txt");
   web_buf_puts(&json, ",\"tune\":");
   append_file_json(&json, "/data/ampr_emu_tune.txt");
