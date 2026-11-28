@@ -61,6 +61,12 @@ bool launch_running_title(char *title_id, size_t size) {
   return false;
 }
 
+int launch_close_title(log_t *log, char *error, size_t size) {
+  (void)log;
+  snprintf(error, size, "close is not available on the host");
+  return -1;
+}
+
 void launch_self_check(void) {
   static const struct {
     const char *id;
@@ -100,25 +106,34 @@ bool launch_running_title(char *title_id, size_t size) {
 }
 
 typedef int (*lnc_launch_fn)(const char *title_id, const char **argv, launch_ctx_t *ctx);
+typedef int (*lnc_kill_fn)(uint32_t app_id);
 
 static lnc_launch_fn g_lnc_launch;
 static pthread_once_t g_lnc_once = PTHREAD_ONCE_INIT;
 
-/* libSceSystemService exports, resolved by NID so an unavailable symbol cannot
- * stop the payload from loading. f-Q8Nd33FBc = sceLncUtilInitialize,
- * +nRJUD-7qCk = sceLncUtilLaunchApp. */
-static void lnc_init(void) {
+/* A libSceSystemService export by NID; NULL when the module or symbol is absent. */
+static void *system_service_fn(const char *nid) {
   uint32_t handle = 0;
-  intptr_t init;
+  intptr_t address;
+
+  if (kernel_dynlib_handle(-1, "libSceSystemService.sprx", &handle)) {
+    return NULL;
+  }
+  address = kernel_dynlib_resolve(-1, handle, nid);
+  return address ? (void *)address : NULL;
+}
+
+/* Resolved by NID so an unavailable symbol cannot stop the payload from
+ * loading. f-Q8Nd33FBc = sceLncUtilInitialize, +nRJUD-7qCk =
+ * sceLncUtilLaunchApp. */
+static void lnc_init(void) {
+  int (*init)(void) = (int (*)(void))system_service_fn("f-Q8Nd33FBc");
 
   (void)sceUserServiceInitialize(NULL);
-  if (kernel_dynlib_handle(-1, "libSceSystemService.sprx", &handle)) {
-    return;
+  if (init) {
+    (void)init();
   }
-  if ((init = kernel_dynlib_resolve(-1, handle, "f-Q8Nd33FBc"))) {
-    (void)((int (*)(void))init)();
-  }
-  g_lnc_launch = (lnc_launch_fn)kernel_dynlib_resolve(-1, handle, "+nRJUD-7qCk");
+  g_lnc_launch = (lnc_launch_fn)system_service_fn("+nRJUD-7qCk");
 }
 
 /* Submitted, or 0x80940005, which LncUtil returns for titles it starts anyway. */
@@ -159,6 +174,33 @@ int launch_title(const char *title_id, log_t *log, char *error, size_t size) {
   }
   snprintf(error, size, "launch failed (0x%x)", (unsigned)result);
   return -1;
+}
+
+int launch_close_title(log_t *log, char *error, size_t size) {
+  lnc_kill_fn kill;
+  int app_id = sceSystemServiceGetAppIdOfRunningBigApp();
+  int result;
+
+  if (app_id <= 0) {
+    snprintf(error, size, "the game is not running");
+    return -1;
+  }
+  pthread_once(&g_lnc_once, lnc_init);
+  /* SZ2uH5Abws8 = sceLncUtilKillApp. */
+  kill = (lnc_kill_fn)system_service_fn("SZ2uH5Abws8");
+  if (!kill) {
+    snprintf(error, size, "sceLncUtilKillApp is not available");
+    return -1;
+  }
+  result = kill((uint32_t)app_id);
+  if (log) {
+    log_printf(log, "close app 0x%x: sceLncUtilKillApp: 0x%x", (unsigned)app_id, (unsigned)result);
+  }
+  if (result) {
+    snprintf(error, size, "close failed (0x%x)", (unsigned)result);
+    return -1;
+  }
+  return 0;
 }
 
 #endif

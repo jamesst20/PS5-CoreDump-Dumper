@@ -16,6 +16,12 @@ bool launch_valid_title_id(const char *title_id);
 bool launch_running_title(char *title_id, size_t size);
 
 /*
+ * Stop the running game, as the home screen's "Close game" does.
+ * Returns 0 once the close is taken, -1 with a message in error otherwise.
+ */
+int launch_close_title(log_t *log, char *error, size_t size);
+
+/*
  * Start an installed title for the foreground user, as its home tile does.
  * Returns 0 once a launch is taken, -1 with a message in error otherwise.
  */

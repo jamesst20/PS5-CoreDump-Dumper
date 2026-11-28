@@ -752,6 +752,25 @@ static void api_running(int fd) {
   web_send_buffer(fd, 200, "OK", "application/json", &json);
 }
 
+static void api_close(int fd, const char *title_id) {
+  char error[128];
+  char running[16];
+
+  if (!launch_valid_title_id(title_id)) {
+    web_send_text(fd, 404, "Not Found", "invalid title id\n");
+    return;
+  }
+  if (!launch_running_title(running, sizeof(running)) || strcmp(running, title_id)) {
+    web_send_text(fd, 409, "Conflict", "the game is not running\n");
+    return;
+  }
+  if (launch_close_title(web_log, error, sizeof(error))) {
+    web_send_text(fd, 502, "Bad Gateway", error);
+    return;
+  }
+  web_send_reply(fd, 204, "No Content", NULL, NULL, NULL, 0);
+}
+
 static void api_launch(int fd, const char *title_id) {
   char error[128];
   char running[16];
@@ -797,6 +816,10 @@ static void handle_api(int fd, const char *method, const char *path, const char 
   }
   if (!strcmp(segments[1], "launch") && post && count == 3) {
     api_launch(fd, segments[2]);
+    return;
+  }
+  if (!strcmp(segments[1], "close") && post && count == 3) {
+    api_close(fd, segments[2]);
     return;
   }
   if (!strcmp(segments[1], "log") && get && count == 2) {
@@ -860,7 +883,7 @@ static void handle_request(int fd, char *request, bool csrf) {
   if (!strncmp(target, "/api/debug", 10) && (!target[10] || target[10] == '/')) {
     web_debug_route(fd, method, target, query, csrf);
   } else if (!strncmp(target, "/api/", 5)) {
-    if (!strcmp(method, "POST") && strncmp(target, "/api/launch/", 12)) {
+    if (!strcmp(method, "POST") && strncmp(target, "/api/launch/", 12) && strncmp(target, "/api/close/", 11)) {
       web_send_text(fd, 405, "Method Not Allowed", "method not allowed\n");
     } else {
       handle_api(fd, method, target, query);
