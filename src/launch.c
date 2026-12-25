@@ -116,6 +116,7 @@ typedef int (*lnc_launch_fn)(const char *title_id, const char **argv, launch_ctx
 typedef int (*lnc_kill_fn)(uint32_t app_id);
 
 static lnc_launch_fn g_lnc_launch;
+static lnc_kill_fn g_lnc_kill;
 static pthread_once_t g_lnc_once = PTHREAD_ONCE_INIT;
 
 /* A libSceSystemService export by NID; NULL when the module or symbol is absent. */
@@ -132,7 +133,9 @@ static void *system_service_fn(const char *nid) {
 
 /* Resolved by NID so an unavailable symbol cannot stop the payload from
  * loading. f-Q8Nd33FBc = sceLncUtilInitialize, +nRJUD-7qCk =
- * sceLncUtilLaunchApp. */
+ * sceLncUtilLaunchApp, SZ2uH5Abws8 = sceLncUtilKillApp. All of them are
+ * resolved here because the SDK's kernel reads are not thread safe and
+ * requests run on separate threads. */
 static void lnc_init(void) {
   int (*init)(void) = (int (*)(void))system_service_fn("f-Q8Nd33FBc");
 
@@ -141,6 +144,7 @@ static void lnc_init(void) {
     (void)init();
   }
   g_lnc_launch = (lnc_launch_fn)system_service_fn("+nRJUD-7qCk");
+  g_lnc_kill = (lnc_kill_fn)system_service_fn("SZ2uH5Abws8");
 }
 
 /* Submitted, or 0x80940005, which LncUtil returns for titles it starts anyway. */
@@ -188,7 +192,6 @@ int launch_title(const char *title_id, log_t *log, char *error, size_t size) {
 }
 
 int launch_close_title(log_t *log, char *error, size_t size) {
-  lnc_kill_fn kill;
   int app_id = sceSystemServiceGetAppIdOfRunningBigApp();
   int result;
 
@@ -197,13 +200,11 @@ int launch_close_title(log_t *log, char *error, size_t size) {
     return -1;
   }
   pthread_once(&g_lnc_once, lnc_init);
-  /* SZ2uH5Abws8 = sceLncUtilKillApp. */
-  kill = (lnc_kill_fn)system_service_fn("SZ2uH5Abws8");
-  if (!kill) {
+  if (!g_lnc_kill) {
     snprintf(error, size, "sceLncUtilKillApp is not available");
     return -1;
   }
-  result = kill((uint32_t)app_id);
+  result = g_lnc_kill((uint32_t)app_id);
   if (log) {
     log_printf(log, "close app 0x%x: sceLncUtilKillApp: 0x%x", (unsigned)app_id, (unsigned)result);
   }

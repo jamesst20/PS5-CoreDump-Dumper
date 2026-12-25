@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,9 @@ struct klog {
   log_t *log;
   pthread_t thread;
   pthread_mutex_t mutex;
-  volatile bool stopping;
+  atomic_bool stopping;
+  atomic_bool paused;
+  atomic_bool released;
   int fd;
   int64_t last_open_log_ms;
   int64_t retention_ms;
@@ -128,6 +131,16 @@ static void *capture_thread(void *argument) {
   while (!klog->stopping) {
     ssize_t count;
 
+    if (klog->paused) {
+      if (klog->fd >= 0) {
+        close(klog->fd);
+        klog->fd = -1;
+      }
+      klog->released = true;
+      sleep_ms(50);
+      continue;
+    }
+
     if (klog->fd < 0) {
       klog->fd = fs_open_root(DUMPER_KLOG_PATH, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
       if (klog->fd < 0) {
@@ -183,6 +196,23 @@ klog_t *klog_start(log_t *log) {
   log_printf(log, "kernel log capture started");
 
   return klog;
+}
+
+void klog_pause(klog_t *klog, bool paused) {
+  if (!klog) {
+    return;
+  }
+
+  if (!paused) {
+    klog->paused = false;
+    return;
+  }
+
+  klog->released = false;
+  klog->paused = true;
+  for (int waited = 0; !klog->released && waited < DUMPER_RELEASE_WAIT_MS; waited += 10) {
+    sleep_ms(10);
+  }
 }
 
 void klog_stop(klog_t *klog) {

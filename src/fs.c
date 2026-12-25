@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "fs.h"
 
-#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdint.h>
@@ -20,34 +19,36 @@ int32_t kernel_set_proc_rootdir(pid_t pid, intptr_t vnode);
 
 static const char *const temp_suffixes[] = {".tmp", ".part"};
 
-int fs_open_root(const char *path, int flags) {
-  int saved_errno;
-  intptr_t rootdir;
-  intptr_t rootvnode;
-  pid_t pid;
-  int fd;
+static int g_root_fd = -1;
 
-  if ((fd = open(path, flags)) >= 0) {
-    return fd;
+bool fs_pin_root(void) {
+  pid_t pid = getpid();
+  intptr_t rootvnode = kernel_get_root_vnode();
+  intptr_t rootdir = kernel_get_proc_rootdir(pid);
+
+  if (!rootvnode || !rootdir) {
+    return false;
+  }
+  if (rootdir == rootvnode) {
+    g_root_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    return g_root_fd >= 0;
   }
 
-  pid = getpid();
-  if (!(rootvnode = kernel_get_root_vnode())) {
-    return -1;
-  }
-  if (!(rootdir = kernel_get_proc_rootdir(pid))) {
-    return -1;
-  }
   if (kernel_set_proc_rootdir(pid, rootvnode)) {
-    return -1;
+    return false;
   }
-
-  fd = open(path, flags);
-  saved_errno = errno;
-
+  g_root_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   kernel_set_proc_rootdir(pid, rootdir);
-  errno = saved_errno;
 
+  return g_root_fd >= 0;
+}
+
+int fs_open_root(const char *path, int flags) {
+  int fd = open(path, flags);
+
+  if (fd < 0 && g_root_fd >= 0) {
+    fd = openat(g_root_fd, path + 1, flags);
+  }
   return fd;
 }
 

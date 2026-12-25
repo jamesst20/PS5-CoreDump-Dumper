@@ -48,11 +48,20 @@ The payload runs until stopped. Its PID is written to
 `/data/ps5-coredump-dumper/dumper.log`; it appears in Payload Manager as
 `coredump-dump.elf`.
 
-Only one instance runs at a time. Launching the payload again terminates the
-previous instance and takes over.
+Only one instance runs at a time. Launching the payload again asks the previous
+instance to exit, kills it if it does not within 5 seconds, and takes over.
 
 No interaction is required after startup. The dumper reports readiness with a
 debug toast and a log entry.
+
+### Rest mode
+
+The payload keeps running through rest mode. It closes `/dev/klog`, the watch
+directory and the web port when the console starts to suspend, opens them again
+after waking, and shows a "service restored" toast once the network is back.
+The web port is also reopened whenever the console gets a new IP address.
+`dumper.log` records each step in lines starting with `power:`, `network:` and
+`web:`.
 
 ## Web UI
 
@@ -193,7 +202,7 @@ Other targets:
 make version     # print the current version
 make ui          # rebuild and embed the web UI
 make deploy      # build and upload to PS5_HOST:PS5_PORT
-make host-test   # host-side smoke test with kernel stubs
+make host-test   # host-side smoke tests with kernel stubs
 make format      # apply .clang-format
 make clean
 ```

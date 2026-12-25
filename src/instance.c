@@ -6,6 +6,7 @@
 #include "instance.h"
 
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,12 +17,14 @@
 #include <unistd.h>
 
 #include "config.h"
+#include "util.h"
 
 /* Offsets of p_pid and p_comm in a FreeBSD kinfo_proc record. */
 #define KI_PID_OFFSET 72
 #define KI_COMM_OFFSET 447
 
-#define MAX_ROUNDS 10
+#define MAX_INSTANCES 10
+#define EXIT_POLL_MS 100
 
 void instance_claim_name(void) {
 #ifdef SYS_thr_set_name
@@ -73,10 +76,20 @@ static pid_t find_other(void) {
   return found;
 }
 
+static bool wait_for_exit(pid_t pid) {
+  for (int waited = 0; waited < DUMPER_REPLACE_WAIT_MS; waited += EXIT_POLL_MS) {
+    if (find_other() != pid) {
+      return true;
+    }
+    sleep_ms(EXIT_POLL_MS);
+  }
+  return false;
+}
+
 int instance_take_over(void) {
   int stopped = 0;
 
-  for (int round = 0; round < MAX_ROUNDS; round++) {
+  while (stopped < MAX_INSTANCES) {
     pid_t pid = find_other();
 
     if (pid == -2) {
@@ -86,9 +99,16 @@ int instance_take_over(void) {
       return stopped;
     }
 
-    kill(pid, SIGKILL);
+    /* Ask first: a SIGKILL can land in the middle of a kernel write or while
+     * the process root is switched, and that can panic the console. */
+    kill(pid, SIGTERM);
+    if (!wait_for_exit(pid)) {
+      kill(pid, SIGKILL);
+      if (!wait_for_exit(pid)) {
+        return -2;
+      }
+    }
     stopped++;
-    sleep(1);
   }
 
   return stopped;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "log.h"
@@ -12,6 +13,12 @@ typedef struct klog klog_t;
  */
 klog_t *klog_start(log_t *log);
 void klog_stop(klog_t *klog);
+
+/*
+ * Close /dev/klog while the console is in rest mode and open it again
+ * afterwards.  Pausing waits briefly for the descriptor to be closed.
+ */
+void klog_pause(klog_t *klog, bool paused);
 
 /*
  * Write captured log lines in the interval

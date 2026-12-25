@@ -16,3 +16,9 @@ void dumper_destroy(dumper_t *dumper);
  * tracked, so callers know whether to use the active poll interval.
  */
 bool dumper_poll(dumper_t *dumper);
+
+/* True while at least one coredump is being tracked. */
+bool dumper_busy(const dumper_t *dumper);
+
+/* Close the watch directory; the next poll opens it again. */
+void dumper_release_watch(dumper_t *dumper);

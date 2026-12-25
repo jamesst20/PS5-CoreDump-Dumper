@@ -52,6 +52,22 @@
 #define DUMPER_KLOG_GRACE_MS 3000
 #define DUMPER_KLOG_MAX_BYTES (8u * 1024u * 1024u)
 
+/* Rest mode.  A nap that takes this much longer than requested means the
+ * whole process was frozen. */
+#define DUMPER_ASLEEP_MS 250
+#define DUMPER_FROZEN_MS 5000
+#ifndef DUMPER_RESUME_GRACE_MS
+#define DUMPER_RESUME_GRACE_MS 10000
+#endif
+#define DUMPER_RELEASE_WAIT_MS 1000
+/* The network can take a while to come back after waking. */
+#define DUMPER_NETWORK_CHECK_MS 2000
+#define DUMPER_NETWORK_WAIT_MS 30000
+
+/* How long a replaced instance gets to exit cleanly before SIGKILL, and
+ * again before it is considered stuck. */
+#define DUMPER_REPLACE_WAIT_MS 5000
+
 #define DUMPER_COPY_CHUNK (8u * 1024u * 1024u)
 #define DUMPER_READ_CHUNK (64u * 1024u)
 

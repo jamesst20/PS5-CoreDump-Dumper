@@ -591,9 +591,9 @@ static void scan_watch_dir(dumper_t *dumper) {
 
   scan_fd = openat(dumper->watch_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
   if (scan_fd < 0) {
-    if (errno == ENOENT) {
-      close(dumper->watch_fd);
-      dumper->watch_fd = -1;
+    /* Deleted, or stale after rest mode: open it again on the next poll. */
+    if (errno != EMFILE && errno != ENFILE && errno != EINTR) {
+      dumper_release_watch(dumper);
     }
     return;
   }
@@ -680,14 +680,21 @@ void dumper_destroy(dumper_t *dumper) {
     finish_dump(dumper, dump);
   }
 
-  if (dumper->watch_fd >= 0) {
-    close(dumper->watch_fd);
-  }
+  dumper_release_watch(dumper);
 
   free(dumper->remembered);
   free(dumper->dumps);
   free(dumper->buffer);
   free(dumper);
+}
+
+bool dumper_busy(const dumper_t *dumper) { return dumper->dump_count > 0; }
+
+void dumper_release_watch(dumper_t *dumper) {
+  if (dumper->watch_fd >= 0) {
+    close(dumper->watch_fd);
+    dumper->watch_fd = -1;
+  }
 }
 
 bool dumper_poll(dumper_t *dumper) {

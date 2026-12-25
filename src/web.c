@@ -11,9 +11,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -26,6 +28,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 
 #include "config.h"
@@ -47,9 +50,19 @@
 #define COPY_MAX (64u * 1024u)
 #define WEB_THREAD_STACK (512u * 1024u)
 #define RUN_NAME_MAX 64
+#define WEB_POLL_MS 250
+#define WEB_RETRY_MS 1000
+/* Connections cut off by rest mode never report an error by themselves. */
+#define WEB_IO_TIMEOUT_S 30
 
 /* Set by web_start; launch attempts are logged to dumper.log. */
 static log_t *web_log;
+
+/* The accept thread owns the listening socket; others only set requests. */
+static unsigned short web_port;
+static atomic_bool web_paused;
+static atomic_bool web_rebind;
+static atomic_bool web_is_listening;
 
 typedef struct {
   char name[NAME_MAX + 1];
@@ -1246,78 +1259,185 @@ static bool thread_attributes(pthread_attr_t *attributes) {
   return true;
 }
 
+static int open_listener(void) {
+  int server = socket(AF_INET, SOCK_STREAM, 0);
+  struct sockaddr_in address;
+  int one = 1;
+  int flags;
+
+  if (server < 0) {
+    return -1;
+  }
+  setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+  setsockopt(server, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_ANY);
+  address.sin_port = htons(web_port);
+
+  /* Non-blocking, so a connection dropped between poll and accept cannot
+   * leave the thread stuck in accept. */
+  flags = fcntl(server, F_GETFL, 0);
+  if (flags < 0 || fcntl(server, F_SETFL, flags | O_NONBLOCK) || bind(server, (struct sockaddr *)&address, sizeof(address)) ||
+      listen(server, 16)) {
+    int saved_errno = errno;
+
+    close(server);
+    errno = saved_errno;
+    return -1;
+  }
+  return server;
+}
+
+static void serve_connection(int fd, const pthread_attr_t *attributes) {
+  struct timeval timeout = {.tv_sec = WEB_IO_TIMEOUT_S};
+  pthread_t thread;
+  int flags = fcntl(fd, F_GETFL, 0);
+
+  /* FreeBSD passes O_NONBLOCK on to accepted sockets. */
+  if (flags >= 0) {
+    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+  }
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+
+  if (pthread_create(&thread, attributes, connection_thread, (void *)(intptr_t)fd)) {
+    close(fd);
+  } else {
+    pthread_detach(thread);
+  }
+}
+
+/* Returns false when the listening socket is dead and has to be replaced. */
+static bool accept_one(int server, const pthread_attr_t *attributes) {
+  struct pollfd entry = {.fd = server, .events = POLLIN};
+  int ready = poll(&entry, 1, WEB_POLL_MS);
+  int fd;
+
+  if (ready < 0) {
+    return errno == EINTR;
+  }
+  if (ready == 0) {
+    return true;
+  }
+  if (entry.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+    errno = ENOTCONN;
+    return false;
+  }
+
+  fd = accept(server, NULL, NULL);
+  if (fd >= 0) {
+    serve_connection(fd, attributes);
+    return true;
+  }
+  switch (errno) {
+  case EINTR:
+  case EAGAIN:
+  case ECONNABORTED:
+    return true;
+  case EMFILE:
+  case ENFILE:
+  case ENOBUFS:
+  case ENOMEM:
+    sleep_ms(WEB_POLL_MS);
+    return true;
+  default:
+    return false;
+  }
+}
+
 static void *accept_thread(void *argument) {
   int server = (int)(intptr_t)argument;
   pthread_attr_t attributes;
   bool sized = thread_attributes(&attributes);
+  bool failure_logged = server < 0;
 
   for (;;) {
-    int fd = accept(server, NULL, NULL);
-    if (fd < 0) {
-      if (errno == EINTR) {
-        continue;
+    bool paused = web_paused;
+
+    if (paused || atomic_exchange(&web_rebind, false)) {
+      if (server >= 0) {
+        close(server);
+        server = -1;
       }
-      sleep_ms(100);
+      web_is_listening = false;
+    }
+    if (paused) {
+      sleep_ms(50);
       continue;
     }
-#ifdef SO_NOSIGPIPE
-    int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-    pthread_t thread;
-    if (pthread_create(&thread, sized ? &attributes : NULL, connection_thread, (void *)(intptr_t)fd)) {
-      close(fd);
-    } else {
-      pthread_detach(thread);
+
+    if (server < 0) {
+      server = open_listener();
+      if (server < 0) {
+        if (!failure_logged) {
+          log_printf(web_log, "web: cannot listen on port %u, retrying: %s", web_port, strerror(errno));
+          failure_logged = true;
+        }
+        sleep_ms(WEB_RETRY_MS);
+        continue;
+      }
+      failure_logged = false;
+      web_is_listening = true;
+      log_printf(web_log, "web: listening on port %u", web_port);
+    }
+
+    if (!accept_one(server, sized ? &attributes : NULL)) {
+      log_printf(web_log, "web: listening socket failed, reopening: %s", strerror(errno));
+      web_rebind = true;
+      sleep_ms(WEB_POLL_MS);
     }
   }
   return NULL;
 }
 
 int web_start(unsigned short port, log_t *log) {
-  int server = socket(AF_INET, SOCK_STREAM, 0);
-  struct sockaddr_in address;
   pthread_t thread;
   pthread_attr_t attributes;
   bool sized;
-  int one = 1;
+  int server;
 
   web_log = log;
-  if (server < 0) {
-    return -1;
-  }
+  web_port = port;
   /* The console's socket layer does not always honour SO_NOSIGPIPE. A write
    * to a dropped connection would otherwise terminate the whole payload. */
   signal(SIGPIPE, SIG_IGN);
-  setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
 
-  memset(&address, 0, sizeof(address));
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_ANY);
-  address.sin_port = htons(port);
-
-  if (bind(server, (struct sockaddr *)&address, sizeof(address)) || listen(server, 16)) {
-    if (log) {
-      log_printf(log, "web: cannot bind port %u: %s", port, strerror(errno));
-    }
-    close(server);
-    return -1;
+  server = open_listener();
+  if (server < 0) {
+    log_printf(log, "web: cannot listen on port %u, retrying: %s", port, strerror(errno));
+  } else {
+    log_printf(log, "web: listening on port %u", port);
   }
-#ifdef SO_NOSIGPIPE
-  setsockopt(server, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
+  web_is_listening = server >= 0;
 
   sized = thread_attributes(&attributes);
   if (pthread_create(&thread, sized ? &attributes : NULL, accept_thread, (void *)(intptr_t)server)) {
-    if (log) {
-      log_printf(log, "web: cannot create the server thread");
+    log_printf(log, "web: cannot create the server thread");
+    web_is_listening = false;
+    if (server >= 0) {
+      close(server);
     }
-    close(server);
     return -1;
   }
   pthread_detach(thread);
-  if (log) {
-    log_printf(log, "web: listening on port %u", port);
-  }
-  return 0;
+  return server < 0 ? -1 : 0;
 }
+
+void web_pause(bool paused) {
+  web_paused = paused;
+  for (int waited = 0; paused && web_is_listening && waited < DUMPER_RELEASE_WAIT_MS; waited += 10) {
+    sleep_ms(10);
+  }
+}
+
+void web_reopen(void) { web_rebind = true; }
+
+bool web_listening(void) { return web_is_listening; }
